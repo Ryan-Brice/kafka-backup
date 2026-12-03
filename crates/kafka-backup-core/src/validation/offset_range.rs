@@ -24,17 +24,37 @@ impl ValidationCheck for OffsetRangeCheck {
     }
 
     async fn run(&self, ctx: &ValidationContext) -> Result<ValidationResult> {
+        let policies = super::policy::resolve(ctx).await;
+        self.run_with_policies(ctx, &policies).await
+    }
+
+    async fn run_with_policies(
+        &self,
+        ctx: &ValidationContext,
+        policies: &super::policy::TopicPolicies,
+    ) -> Result<ValidationResult> {
         let start = Instant::now();
 
         let mut partitions_checked: u64 = 0;
         let mut partitions_passed: u64 = 0;
         let mut issues: Vec<serde_json::Value> = Vec::new();
+        let mut advisory_bounds = Vec::new();
 
         for topic_backup in &ctx.backup_manifest.topics {
+            let compacted = policies
+                .get(&topic_backup.name)
+                .is_some_and(|p| p.compacted());
             for partition in &topic_backup.partitions {
                 partitions_checked += 1;
 
-                if partition.segments.is_empty() {
+                if compacted && !partition.gaps.is_empty() {
+                    issues.push(serde_json::json!({
+                        "topic": topic_backup.name, "partition": partition.partition_id,
+                        "issue": "known_archive_loss",
+                    }));
+                    continue;
+                }
+                if !compacted && partition.segments.is_empty() {
                     partitions_passed += 1;
                     continue;
                 }
@@ -65,6 +85,23 @@ impl ValidationCheck for OffsetRangeCheck {
                     .await
                 {
                     Ok((earliest, latest)) => {
+                        if compacted {
+                            if earliest > latest {
+                                issues.push(serde_json::json!({
+                                    "topic": topic_backup.name, "partition": partition.partition_id,
+                                    "issue": "invalid_offset_bounds", "earliest": earliest, "latest": latest,
+                                }));
+                            } else {
+                                advisory_bounds.push(serde_json::json!({
+                                    "topic": topic_backup.name, "partition": partition.partition_id,
+                                    "archive_low": partition.segments.iter().map(|s| s.start_offset).min(),
+                                    "archive_high": partition.last_offset(),
+                                    "earliest": earliest, "latest": latest,
+                                    "reason": "compacted topic: physical offsets do not establish logical state equality",
+                                }));
+                            }
+                            continue;
+                        }
                         let mut partition_ok = true;
 
                         // The restored cluster's latest offset should cover the backup's
@@ -111,15 +148,17 @@ impl ValidationCheck for OffsetRangeCheck {
         }
 
         let duration_ms = start.elapsed().as_millis() as u64;
-        let outcome = if issues.is_empty() {
-            CheckOutcome::Passed
-        } else {
+        let outcome = if !issues.is_empty() {
             CheckOutcome::Failed
+        } else if !advisory_bounds.is_empty() && partitions_passed == 0 {
+            CheckOutcome::Skipped
+        } else {
+            CheckOutcome::Passed
         };
 
         let detail = format!(
-            "{partitions_checked} partitions checked; {partitions_passed} passed; {} issues",
-            issues.len()
+            "{partitions_checked} partitions checked; {partitions_passed} passed; {} compacted bounds advisory only; {} issues",
+            advisory_bounds.len(), issues.len()
         );
 
         Ok(ValidationResult {
@@ -131,6 +170,7 @@ impl ValidationCheck for OffsetRangeCheck {
                 "partitions_checked": partitions_checked,
                 "partitions_passed": partitions_passed,
                 "issues": issues,
+                "advisory_bounds": advisory_bounds,
             }),
             duration_ms,
         })

@@ -34,23 +34,58 @@ impl ValidationCheck for MessageCountCheck {
     }
 
     async fn run(&self, ctx: &ValidationContext) -> Result<ValidationResult> {
-        self.run_counts(
+        let policies = super::policy::resolve(ctx).await;
+        self.run_with_policies(ctx, &policies).await
+    }
+
+    async fn run_with_policies(
+        &self,
+        ctx: &ValidationContext,
+        policies: &super::policy::TopicPolicies,
+    ) -> Result<ValidationResult> {
+        self.run_policy_counts(
             &ctx.backup_manifest,
             ctx.target_client.as_ref(),
             ctx.storage.as_ref(),
             ctx.pitr_timestamp,
+            policies,
+            ctx.backup_manifest
+                .source_brokers
+                .iter()
+                .any(|broker| ctx.target_bootstrap_servers.contains(broker)),
         )
         .await
     }
 }
 
 impl MessageCountCheck {
+    #[cfg(test)]
     async fn run_counts(
         &self,
         manifest: &crate::manifest::BackupManifest,
         fetcher: &dyn PartitionFetcher,
         storage: &dyn crate::storage::StorageBackend,
         pitr_timestamp: Option<i64>,
+    ) -> Result<ValidationResult> {
+        self.run_policy_counts(
+            manifest,
+            fetcher,
+            storage,
+            pitr_timestamp,
+            &Default::default(),
+            false,
+        )
+        .await
+    }
+
+    async fn run_policy_counts(
+        &self,
+        manifest: &crate::manifest::BackupManifest,
+        fetcher: &dyn PartitionFetcher,
+        storage: &dyn crate::storage::StorageBackend,
+        pitr_timestamp: Option<i64>,
+        policies: &super::policy::TopicPolicies,
+        same_source: bool,
     ) -> Result<ValidationResult> {
         let start = Instant::now();
         let mut total_expected = 0i64;
@@ -59,6 +94,8 @@ impl MessageCountCheck {
         let mut topic_counts = Vec::new();
         let mut offset_summary = String::new();
         let mut counts_complete = true;
+        let mut warnings = 0;
+        let mut keyed_topics = 0;
 
         for topic in &manifest.topics {
             if !self.config.topics.is_empty() && !self.config.topics.contains(&topic.name) {
@@ -69,7 +106,48 @@ impl MessageCountCheck {
             let mut observed = Some(0i64);
             let mut topic_passed = true;
             let mut topic_complete = true;
+            let mut topic_warned = false;
+            let policy = policies.get(&topic.name);
+            let compacted = policy.is_some_and(|p| p.compacted());
+            keyed_topics += usize::from(compacted);
             for partition in &topic.partitions {
+                if let Some(policy) = policy.filter(|p| p.compacted()) {
+                    let row = super::keyed_state::compare(
+                        fetcher,
+                        storage,
+                        &topic.name,
+                        partition,
+                        policy,
+                        pitr_timestamp,
+                        same_source,
+                    )
+                    .await;
+                    let e = row["expected"].as_i64();
+                    let o = row["observed"].as_i64();
+                    total_expected += e.unwrap_or(0);
+                    total_restored += o.unwrap_or(0);
+                    expected = expected.zip(e).map(|(a, b)| a + b);
+                    observed = observed.zip(o).map(|(a, b)| a + b);
+                    topic_complete &= row["scan_complete"] == true;
+                    topic_warned |= row["outcome"] == "WARNING";
+                    if row["outcome"] == "FAILED" {
+                        topic_passed = false;
+                        let mut discrepancy = row.clone();
+                        discrepancy["topic"] = serde_json::json!(topic.name);
+                        discrepancies.push(discrepancy);
+                    }
+                    if let (Some(first), Some(end)) = (
+                        row["target_start_offset"].as_i64(),
+                        row["target_end_offset"].as_i64(),
+                    ) {
+                        offset_summary.push_str(&format!(
+                            "{}:{}:{}:{}\n",
+                            topic.name, partition.partition_id, first, end
+                        ));
+                    }
+                    partitions.push(row);
+                    continue;
+                }
                 let options = crate::config::RestoreOptions {
                     time_window_end: pitr_timestamp,
                     ..Default::default()
@@ -152,6 +230,18 @@ impl MessageCountCheck {
             }
             counts_complete &= topic_complete;
             let mut row = comparison(expected, observed, topic_passed, topic_complete);
+            if topic_passed && topic_warned {
+                row["outcome"] = serde_json::json!("WARNING");
+                warnings += 1;
+            }
+            row["validation_method"] = serde_json::json!(if compacted {
+                "latest_key_value_state"
+            } else {
+                "physical_record_count"
+            });
+            if let Some(policy) = policy {
+                row["cleanup_policy"] = serde_json::json!(policy);
+            }
             row["topic"] = serde_json::json!(topic.name);
             row["manifest_count"] = serde_json::json!(topic
                 .partitions
@@ -164,15 +254,23 @@ impl MessageCountCheck {
         }
         let mut hasher = Sha256::new();
         hasher.update(offset_summary.as_bytes());
-        let outcome = if discrepancies.is_empty() {
-            CheckOutcome::Passed
-        } else {
+        let outcome = if !discrepancies.is_empty() {
             CheckOutcome::Failed
+        } else if warnings > 0 {
+            CheckOutcome::Warning
+        } else {
+            CheckOutcome::Passed
         };
         let mut detail = format!(
             "{} topics; {total_expected} messages expected, {total_restored} restored; {} discrepancies",
             topic_counts.len(), discrepancies.len()
         );
+        if keyed_topics > 0 {
+            detail = format!(
+                "{} topics; {keyed_topics} use latest key/value state; {} discrepancies; {warnings} topics inconclusive; physical records: {total_expected} archive, {total_restored} target",
+                topic_counts.len(), discrepancies.len()
+            );
+        }
         if !counts_complete {
             detail.push_str(
                 "; INCOMPLETE counts: see partition errors (unknown counts are not zero)",
@@ -185,6 +283,7 @@ impl MessageCountCheck {
             data: serde_json::json!({
                 "check": "MessageCountCheck", "count_method": "read_committed_record_scan",
                 "expected_count_method": "archive_replay_selection",
+                "keyed_state_topics": keyed_topics,
                 "backup_isolation_level": manifest.isolation_level,
                 "pitr_timestamp": pitr_timestamp, "fail_threshold": self.config.fail_threshold,
                 "topics_verified": topic_counts.len(), "total_messages_expected": total_expected,
@@ -223,14 +322,15 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 #[derive(Default)]
-struct PartitionScan {
-    start: Option<i64>,
-    end: Option<i64>,
-    reached: Option<i64>,
-    observed: Option<i64>,
-    high_watermark: Option<i64>,
-    last_stable_offset: Option<i64>,
-    error: Option<String>,
+pub(super) struct PartitionScan {
+    pub(super) start: Option<i64>,
+    pub(super) end: Option<i64>,
+    pub(super) reached: Option<i64>,
+    pub(super) observed: Option<i64>,
+    pub(super) high_watermark: Option<i64>,
+    pub(super) last_stable_offset: Option<i64>,
+    pub(super) error: Option<String>,
+    pub(super) null_keys: u64,
 }
 
 async fn scan_partition(
@@ -238,10 +338,22 @@ async fn scan_partition(
     topic: &str,
     partition: i32,
 ) -> PartitionScan {
+    scan_partition_with_index(fetcher, topic, partition, None).await
+}
+
+pub(super) async fn scan_partition_with_index(
+    fetcher: &dyn PartitionFetcher,
+    topic: &str,
+    partition: i32,
+    mut index: Option<&mut super::keyed_state::StateIndex>,
+) -> PartitionScan {
     let mut scan = PartitionScan::default();
     let result: Result<i64> = async {
         let isolation = IsolationLevel::ReadCommitted;
         let (earliest, latest) = fetcher.partition_offsets(topic, partition, isolation).await?;
+        if earliest < 0 || latest < earliest {
+            return Err(crate::Error::Config(format!("{topic}:{partition}: invalid message scan bounds {earliest}..{latest}")));
+        }
         scan.start = Some(earliest);
         scan.end = Some(latest);
         scan.reached = Some(earliest);
@@ -268,7 +380,11 @@ async fn scan_partition(
                 continue;
             }
             stalled = 0;
-            count += response.records.iter().filter(|r| r.offset >= offset && r.offset < latest).count() as i64;
+            let records: Vec<_> = response.records.into_iter().filter(|r| r.offset >= offset && r.offset < latest).collect();
+            count += records.len() as i64;
+            if let Some(index) = &mut index {
+                scan.null_keys += index.insert(1, &records).await?;
+            }
             offset = response.next_offset.min(latest);
             scan.reached = Some(offset);
         }
@@ -314,6 +430,24 @@ pub fn diagnostic_lines(result: &ValidationResult) -> Vec<String> {
                 number(&topic["manifest_count"])
             ));
             lines.push(comparison_line(topic));
+            if let Some(method) = topic["validation_method"].as_str() {
+                lines.push(format!(
+                    "Validation method: {method}; counts above are physical records"
+                ));
+            }
+            if let Some(policy) = topic.get("cleanup_policy") {
+                for role in ["archive", "target"] {
+                    let policy = &policy[role];
+                    let effective = policy["effective"].as_str().unwrap_or("unknown");
+                    if policy["assumed"] == true {
+                        lines.push(format!(
+                            "Cleanup policy ({role}): unknown; assuming {effective}"
+                        ));
+                    } else {
+                        lines.push(format!("Cleanup policy ({role}): {effective}"));
+                    }
+                }
+            }
             if let Some(partitions) = topic["partitions"].as_array() {
                 for partition in partitions {
                     lines.push(format!(
@@ -331,6 +465,19 @@ pub fn diagnostic_lines(result: &ValidationResult) -> Vec<String> {
                     ));
                     if let Some(error) = partition["error"].as_str() {
                         lines.push(format!("Error: {error}"));
+                    }
+                    if partition["validation_method"] == "latest_key_value_state" {
+                        lines.push(format!(
+                            "Live keys: archive {} | target {}; missing target {}; missing archive {}; changed values {}",
+                            number(&partition["archive_live_keys"]), number(&partition["target_live_keys"]),
+                            number(&partition["missing_target_keys"]), number(&partition["missing_archive_keys"]),
+                            number(&partition["changed_values"])
+                        ));
+                        if let Some(reasons) = partition["inconclusive_reasons"].as_array() {
+                            for reason in reasons.iter().filter_map(|r| r.as_str()) {
+                                lines.push(format!("Inconclusive: {reason}"));
+                            }
+                        }
                     }
                 }
             }
@@ -366,6 +513,55 @@ mod tests {
     use crate::manifest::BackupRecord;
     use std::collections::VecDeque;
     use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn unknown_policy_fallback_preserves_count_outcomes() {
+        use super::super::policy::{ResolvedPolicy, TopicPolicy};
+
+        let mut manifest = crate::manifest::BackupManifest::new("unknown-policy".into());
+        manifest_topic(&mut manifest, "orders", &[2]);
+        let policies = [(
+            "orders".into(),
+            TopicPolicy {
+                archive: ResolvedPolicy::resolve("orders", "archive", None, None),
+                target: ResolvedPolicy::resolve(
+                    "orders",
+                    "target",
+                    None,
+                    Some("unauthorized".into()),
+                ),
+                archive_policy_changed: false,
+            },
+        )]
+        .into();
+        for (offsets, expected) in [
+            (vec![0, 1], CheckOutcome::Passed),
+            (vec![1], CheckOutcome::Failed),
+        ] {
+            let source = Source {
+                bounds: (0, 2),
+                pages: Mutex::new(VecDeque::from([page(&offsets, 2)])),
+            };
+            let result = MessageCountCheck::new(Default::default())
+                .run_policy_counts(
+                    &manifest,
+                    &source,
+                    &crate::storage::MemoryBackend::new(),
+                    None,
+                    &policies,
+                    false,
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.outcome, expected);
+            let topic = &result.data["topic_counts"][0];
+            assert_eq!(topic["validation_method"], "physical_record_count");
+            let policy = &topic["cleanup_policy"]["target"];
+            assert_eq!(policy["effective"], "delete");
+            assert_eq!(policy["assumed"], true);
+            assert!(policy["observed"].is_null());
+        }
+    }
 
     struct Source {
         bounds: (i64, i64),
@@ -504,6 +700,112 @@ mod tests {
                 .get_or_create_topic(name)
                 .get_or_create_partition(partition as i32)
                 .add_segment(segment);
+        }
+    }
+
+    #[tokio::test]
+    async fn compacted_state_not_physical_count_controls_the_result() {
+        use super::super::policy::{ResolvedPolicy, TopicPolicy};
+        use crate::storage::StorageBackend;
+
+        let mut manifest = crate::manifest::BackupManifest::new("compaction".into());
+        manifest_topic(&mut manifest, "orders", &[5]);
+        let mut archive = page(&[0, 1, 2, 3, 4], 5);
+        for record in &mut archive.records {
+            record.key = Some(vec![1]);
+            record.value = Some(vec![record.offset as u8]);
+        }
+        let storage = crate::storage::MemoryBackend::new();
+        storage
+            .put(
+                "orders/0.bin",
+                serde_json::to_vec(&archive.records).unwrap().into(),
+            )
+            .await
+            .unwrap();
+
+        for (policy, target_value, expected_outcome) in [
+            ("compact", 4, CheckOutcome::Passed),
+            ("delete, compact", 4, CheckOutcome::Passed),
+            ("compact", 9, CheckOutcome::Failed),
+            ("compact,delete", 9, CheckOutcome::Failed),
+            ("delete", 4, CheckOutcome::Failed),
+        ] {
+            let mut target = page(&[4], 5);
+            target.records[0].key = Some(vec![1]);
+            target.records[0].value = Some(vec![target_value]);
+            let source = Source {
+                bounds: (0, 5),
+                pages: Mutex::new(VecDeque::from([target])),
+            };
+            let policies = [(
+                "orders".into(),
+                TopicPolicy {
+                    archive: ResolvedPolicy::resolve("orders", "archive", Some(policy), None),
+                    target: ResolvedPolicy::resolve("orders", "target", Some(policy), None),
+                    archive_policy_changed: false,
+                },
+            )]
+            .into();
+            let result = MessageCountCheck::new(Default::default())
+                .run_policy_counts(&manifest, &source, &storage, None, &policies, true)
+                .await
+                .unwrap();
+            let row = &result.data["topic_counts"][0]["partitions"][0];
+            assert_eq!(result.outcome, expected_outcome, "{policy}: {row}");
+            assert_eq!(row["expected"], 5);
+            assert_eq!(row["observed"], 1);
+            if policy != "delete" {
+                assert_eq!(row["archive_live_keys"], 1);
+                assert_eq!(row["target_live_keys"], 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_delete_retention_warns_without_hiding_a_value_mismatch() {
+        use super::super::policy::{ResolvedPolicy, TopicPolicy};
+        use crate::storage::StorageBackend;
+
+        let mut manifest = crate::manifest::BackupManifest::new("retention".into());
+        manifest_topic(&mut manifest, "orders", &[2]);
+        let mut archive = page(&[0, 1], 2);
+        archive.records[0].key = Some(b"retained-out".to_vec());
+        archive.records[1].key = Some(b"surviving".to_vec());
+        let storage = crate::storage::MemoryBackend::new();
+        storage
+            .put(
+                "orders/0.bin",
+                serde_json::to_vec(&archive.records).unwrap().into(),
+            )
+            .await
+            .unwrap();
+        let make_policy =
+            |role| ResolvedPolicy::resolve("orders", role, Some("compact,delete"), None);
+        let policies = [(
+            "orders".into(),
+            TopicPolicy {
+                archive: make_policy("archive"),
+                target: make_policy("target"),
+                archive_policy_changed: false,
+            },
+        )]
+        .into();
+        for (value, outcome) in [(1, CheckOutcome::Warning), (9, CheckOutcome::Failed)] {
+            let mut target = page(&[1], 2);
+            target.records[0].key = Some(b"surviving".to_vec());
+            target.records[0].value = Some(vec![value]);
+            let source = Source {
+                bounds: (1, 2),
+                pages: Mutex::new(VecDeque::from([target])),
+            };
+            let result = MessageCountCheck::new(Default::default())
+                .run_policy_counts(&manifest, &source, &storage, None, &policies, true)
+                .await
+                .unwrap();
+            assert_eq!(result.outcome, outcome);
+            let row = &result.data["topic_counts"][0]["partitions"][0];
+            assert_eq!(row["potentially_retained_out_keys"], 1);
         }
     }
 

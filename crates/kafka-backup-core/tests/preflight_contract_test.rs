@@ -179,6 +179,7 @@ fn write_manifest(dir: &Path, partitions: Vec<PartitionBackup>) -> BackupManifes
             original_partition_count: Some(partitions.len().max(1) as i32),
             source_replication_factor: None,
             configurations: Default::default(),
+            cleanup_policy: None,
             partitions,
         }],
         missing_topics: Vec::new(),

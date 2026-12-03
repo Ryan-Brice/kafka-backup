@@ -70,6 +70,7 @@ impl BackupManifest {
                 original_partition_count: None,
                 source_replication_factor: None,
                 configurations: BTreeMap::new(),
+                cleanup_policy: None,
                 partitions: Vec::new(),
             });
         }
@@ -185,6 +186,11 @@ pub struct TopicBackup {
     /// sensitive, and read-only entries are intentionally excluded.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub configurations: BTreeMap<String, String>,
+
+    /// Most recent effective policy observation. This is not a restore override
+    /// and does not establish policy for historical segments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_policy: Option<crate::kafka::CleanupPolicyObservation>,
 
     /// Partitions in this topic
     pub partitions: Vec<PartitionBackup>,
@@ -1636,6 +1642,25 @@ pub struct DryRunPartitionReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn topic_cleanup_policy_roundtrips_and_legacy_is_unknown() {
+        let legacy = r#"{"name":"orders","partitions":[]}"#;
+        let mut topic: TopicBackup = serde_json::from_str(legacy).unwrap();
+        assert!(topic.cleanup_policy.is_none());
+        assert!(serde_json::to_value(&topic)
+            .unwrap()
+            .get("cleanup_policy")
+            .is_none());
+        topic.cleanup_policy = Some(crate::kafka::CleanupPolicyObservation::unknown(
+            42,
+            "topic authorization failed",
+        ));
+        let encoded = serde_json::to_vec(&topic).unwrap();
+        let decoded: TopicBackup = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.cleanup_policy, topic.cleanup_policy);
+        assert!(decoded.configurations.is_empty());
+    }
 
     /// Issue #155: a null header value must serialize as JSON `null` and
     /// deserialize back to `None` — never collapse into an empty value.

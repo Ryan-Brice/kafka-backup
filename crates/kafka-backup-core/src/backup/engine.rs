@@ -19,7 +19,8 @@ use crate::config::{
 use crate::error::KafkaError;
 use crate::health::HealthCheck;
 use crate::kafka::{
-    ConfigResourceType, FetchResponse, PartitionFetcher, PartitionLeaderRouter, TopicMetadata,
+    CleanupPolicyObservation, ConfigEntry, ConfigResourceType, FetchResponse, PartitionFetcher,
+    PartitionLeaderRouter, TopicMetadata,
 };
 use crate::manifest::{
     BackupManifest, BackupRecord, OffsetGap, OffsetGapReason, PartitionBackup, SegmentMetadata,
@@ -500,6 +501,9 @@ impl BackupEngine {
             .unwrap_or(CompressionType::Zstd);
         let mut manifest = manifest;
         manifest.compression = format!("{:?}", compression).to_lowercase();
+        manifest
+            .source_brokers
+            .clone_from(&source.bootstrap_servers);
 
         // Initialize metrics and health
         let metrics = Arc::new(PerformanceMetrics::new());
@@ -513,6 +517,9 @@ impl BackupEngine {
         // Initialize offset store for continuous backups or when explicitly configured
         let backup_opts = config.backup.clone().unwrap_or_default();
         manifest.isolation_level = Some(backup_opts.isolation_level);
+        manifest
+            .source_cluster_id
+            .clone_from(&backup_opts.source_cluster_id);
 
         // Initialize circuit breakers (Kafka breaker from backup options —
         // advisory health signal; see CircuitBreakerSettings / issue #197).
@@ -673,6 +680,12 @@ impl BackupEngine {
         if let Some(stored) = self.load_stored_manifest().await? {
             warn_on_isolation_change(&self.config.backup_id, stored.isolation_level, isolation);
             self.manifest_persistence.seed(&stored);
+            let mut manifest = self.manifest.lock().await;
+            for stored_topic in stored.topics {
+                let topic = manifest.get_or_create_topic(&stored_topic.name);
+                topic.configurations = stored_topic.configurations;
+                topic.cleanup_policy = stored_topic.cleanup_policy;
+            }
         }
         self.reconcile_checkpoints().await?;
 
@@ -743,16 +756,17 @@ impl BackupEngine {
 
             info!("Backing up {} topics", topics_metadata.len());
 
-            if backup_opts.capture_topic_configs {
-                if let Err(error) = self.capture_topic_configs(&topics_metadata).await {
-                    if backup_opts.require_topic_configs {
-                        return Err(error);
-                    }
-                    warn!(
-                        %error,
-                        "Unable to capture topic configuration; continuing because require_topic_configs=false"
-                    );
+            if let Err(error) = self
+                .capture_topic_configs(&topics_metadata, backup_opts.capture_topic_configs)
+                .await
+            {
+                if backup_opts.require_topic_configs {
+                    return Err(error);
                 }
+                warn!(
+                    %error,
+                    "Unable to capture effective topic policy/configuration; continuing because require_topic_configs=false"
+                );
             }
 
             // Capture snapshot offsets if stop_at_current_offsets is enabled
@@ -1132,41 +1146,51 @@ impl BackupEngine {
         Ok(())
     }
 
-    async fn capture_topic_configs(&self, topics: &[TopicMetadata]) -> Result<()> {
+    async fn capture_topic_configs(
+        &self,
+        topics: &[TopicMetadata],
+        capture_overrides: bool,
+    ) -> Result<()> {
         let resources: Vec<_> = topics
             .iter()
             .map(|topic| (ConfigResourceType::Topic, topic.name.clone()))
             .collect();
-        let described = self.router.describe_configs(&resources).await?;
+        let described = self.router.describe_configs_per_resource(&resources).await;
+        let observed_at = chrono::Utc::now().timestamp_millis();
+        let (mut described, request_error) = match described {
+            Ok(results) => (results, None),
+            Err(error) => (HashMap::new(), Some(error.to_string())),
+        };
         let mut manifest = self.manifest.lock().await;
-
+        let mut first_error = None;
         for topic in topics {
             let entries = described
-                .get(&(ConfigResourceType::Topic, topic.name.clone()))
+                .remove(&(ConfigResourceType::Topic, topic.name.clone()))
                 .ok_or_else(|| {
                     Error::Kafka(crate::error::KafkaError::Protocol(format!(
-                        "DescribeConfigs returned no result for topic {}",
-                        topic.name
+                        "DescribeConfigs for topic {}: {}",
+                        topic.name,
+                        request_error
+                            .as_deref()
+                            .unwrap_or("no resource result returned")
                     )))
-                })?;
-            let captured = entries
-                .iter()
-                .filter(|entry| {
-                    entry.is_topic_override()
-                        && !entry.read_only
-                        && !entry.is_sensitive
-                        && is_recovery_topic_config(&entry.name)
                 })
-                .filter_map(|entry| {
-                    entry
-                        .value
-                        .as_ref()
-                        .map(|value| (entry.name.clone(), value.clone()))
-                })
-                .collect();
-            manifest.get_or_create_topic(&topic.name).configurations = captured;
+                .and_then(|result| result);
+            if let Err(error) = capture_topic_configuration(
+                manifest.get_or_create_topic(&topic.name),
+                entries,
+                capture_overrides,
+                observed_at,
+            ) {
+                warn!(
+                    topic = %topic.name,
+                    %error,
+                    "Effective cleanup.policy is unknown; check topic DescribeConfigs permission and broker configuration"
+                );
+                first_error.get_or_insert(error);
+            }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     async fn finalize(&self) -> Result<()> {
@@ -1683,6 +1707,46 @@ fn plan_snapshot_ranges(
             )
         })
         .collect()
+}
+
+/// Capture the topic configuration for a backup, including cleanup policy and
+/// relevant overrides. Observes the configuration at the specified timestamp.
+fn capture_topic_configuration(
+    topic: &mut crate::manifest::TopicBackup,
+    entries: Result<Vec<ConfigEntry>>,
+    capture_overrides: bool,
+    observed_at: i64,
+) -> Result<()> {
+    let mut observation = match &entries {
+        Ok(entries) => CleanupPolicyObservation::from_entries(entries, observed_at),
+        Err(error) => CleanupPolicyObservation::unknown(observed_at, error.to_string()),
+    };
+    if let Some(old) = &topic.cleanup_policy {
+        if old.policy().is_some() && old.policy() != observation.policy() {
+            let mut historical = old.clone();
+            historical.previous = None;
+            observation.previous = Some(Box::new(historical));
+        } else {
+            observation.previous = old.previous.clone();
+        }
+    }
+    let error = observation.error.clone();
+    topic.cleanup_policy = Some(observation);
+    if let Ok(entries) = entries {
+        if capture_overrides {
+            topic.configurations = entries
+                .into_iter()
+                .filter(|entry| {
+                    entry.is_topic_override()
+                        && !entry.read_only
+                        && !entry.is_sensitive
+                        && is_recovery_topic_config(&entry.name)
+                })
+                .filter_map(|entry| entry.value.map(|value| (entry.name, value)))
+                .collect();
+        }
+    }
+    error.map_or(Ok(()), |error| Err(KafkaError::Protocol(error).into()))
 }
 
 /// Topic configuration a backup captures (explicit, writable,
@@ -2722,6 +2786,12 @@ fn merge_manifests(mut existing: BackupManifest, current: BackupManifest) -> Bac
     if current.isolation_level.is_some() {
         existing.isolation_level = current.isolation_level;
     }
+    if !current.source_brokers.is_empty() {
+        existing.source_brokers = current.source_brokers;
+    }
+    if current.source_cluster_id.is_some() {
+        existing.source_cluster_id = current.source_cluster_id;
+    }
 
     for cur_topic in current.topics {
         if let Some(ex_topic) = existing
@@ -2732,6 +2802,13 @@ fn merge_manifests(mut existing: BackupManifest, current: BackupManifest) -> Bac
             // Update partition count when the current session has fresh metadata
             if cur_topic.original_partition_count.is_some() {
                 ex_topic.original_partition_count = cur_topic.original_partition_count;
+            }
+            if cur_topic.source_replication_factor.is_some() {
+                ex_topic.source_replication_factor = cur_topic.source_replication_factor;
+            }
+            if let Some(observation) = cur_topic.cleanup_policy {
+                ex_topic.cleanup_policy = Some(observation);
+                ex_topic.configurations = cur_topic.configurations;
             }
             for cur_part in cur_topic.partitions {
                 if let Some(ex_part) = ex_topic
@@ -3575,6 +3652,44 @@ mod tests {
 
     // -- merge_manifests tests --
 
+    #[test]
+    fn policy_capture_is_independent_of_overrides_and_does_not_reuse_stale_metadata() {
+        let mut manifest = BackupManifest::new("backup".into());
+        let topic = manifest.get_or_create_topic("orders");
+        topic
+            .configurations
+            .insert("segment.ms".into(), "1000".into());
+        let entries = vec![ConfigEntry {
+            name: "cleanup.policy".into(),
+            value: Some("compact".into()),
+            read_only: false,
+            config_source: 5,
+            is_default: true,
+            is_sensitive: false,
+        }];
+        capture_topic_configuration(topic, Ok(entries), false, 1).unwrap();
+        assert_eq!(
+            topic.cleanup_policy.as_ref().and_then(|p| p.policy()),
+            Some(crate::kafka::CleanupPolicy::Compact)
+        );
+        assert!(!topic.configurations.contains_key("cleanup.policy"));
+        let failed = capture_topic_configuration(
+            topic,
+            Err(KafkaError::Protocol("not authorized".into()).into()),
+            true,
+            2,
+        );
+        assert!(failed.is_err());
+        let observation = topic.cleanup_policy.as_ref().unwrap();
+        assert!(observation.policy().is_none());
+        assert_eq!(observation.observed_at, 2);
+        assert_eq!(
+            observation.previous.as_ref().and_then(|p| p.policy()),
+            Some(crate::kafka::CleanupPolicy::Compact)
+        );
+        assert_eq!(topic.configurations["segment.ms"], "1000");
+    }
+
     fn make_segment(key: &str, start_offset: i64, end_offset: i64) -> SegmentMetadata {
         SegmentMetadata {
             key: key.to_string(),
@@ -3618,6 +3733,7 @@ mod tests {
             original_partition_count: partition_count,
             source_replication_factor: None,
             configurations: Default::default(),
+            cleanup_policy: None,
             partitions,
         }
     }

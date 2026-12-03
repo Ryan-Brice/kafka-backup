@@ -449,6 +449,19 @@ pub async fn describe_configs(
     client: &KafkaClient,
     resources: &[(ConfigResourceType, String)],
 ) -> Result<HashMap<(ConfigResourceType, String), Vec<ConfigEntry>>> {
+    describe_configs_per_resource(client, resources)
+        .await?
+        .into_iter()
+        .map(|(resource, result)| result.map(|entries| (resource, entries)))
+        .collect()
+}
+
+/// Describe effective configuration, retaining successes if another resource
+/// fails. Request/transport errors fail the outer result.
+pub async fn describe_configs_per_resource(
+    client: &KafkaClient,
+    resources: &[(ConfigResourceType, String)],
+) -> Result<HashMap<(ConfigResourceType, String), Result<Vec<ConfigEntry>>>> {
     if resources.is_empty() {
         return Ok(HashMap::new());
     }
@@ -472,25 +485,36 @@ pub async fn describe_configs(
         .send_request(ApiKey::DescribeConfigs, request)
         .await?;
 
+    Ok(describe_configs_results(response, resources))
+}
+
+fn describe_configs_results(
+    response: DescribeConfigsResponse,
+    resources: &[(ConfigResourceType, String)],
+) -> HashMap<(ConfigResourceType, String), Result<Vec<ConfigEntry>>> {
     let mut out = HashMap::new();
     for result in response.results {
+        let Some(resource_type) = ConfigResourceType::from_wire(result.resource_type) else {
+            continue;
+        };
+        let key = (resource_type, result.resource_name.to_string());
         if result.error_code != 0 {
             let msg = result
                 .error_message
                 .as_ref()
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "<no-message>".to_string());
-            return Err(KafkaError::Protocol(format!(
-                "DescribeConfigs failed for {}/{}: error_code={} message={}",
-                result.resource_type, result.resource_name, result.error_code, msg
-            ))
-            .into());
+            out.insert(
+                key,
+                Err(KafkaError::Protocol(format!(
+                    "DescribeConfigs failed for {}/{}: error_code={} message={}",
+                    result.resource_type, result.resource_name, result.error_code, msg
+                ))
+                .into()),
+            );
+            continue;
         }
 
-        let Some(resource_type) = ConfigResourceType::from_wire(result.resource_type) else {
-            continue;
-        };
-        let resource_name = result.resource_name.to_string();
         let entries = result
             .configs
             .into_iter()
@@ -503,10 +527,18 @@ pub async fn describe_configs(
                 is_sensitive: entry.is_sensitive,
             })
             .collect();
-        out.insert((resource_type, resource_name), entries);
+        out.insert(key, Ok(entries));
     }
-
-    Ok(out)
+    for resource in resources {
+        out.entry(resource.clone()).or_insert_with(|| {
+            Err(KafkaError::Protocol(format!(
+                "DescribeConfigs returned no result for {:?}/{}",
+                resource.0, resource.1
+            ))
+            .into())
+        });
+    }
+    out
 }
 
 /// Outcome of IncrementalAlterConfigs for one resource. The broker applies
@@ -665,6 +697,40 @@ mod tests {
     use crate::config::{ConnectionConfig, KafkaConfig, SecurityConfig, TopicSelection};
 
     const NOT_CONTROLLER: i16 = 41;
+
+    #[test]
+    fn describe_configs_retains_success_with_denied_and_missing_resources() {
+        use kafka_protocol::messages::describe_configs_response::{
+            DescribeConfigsResourceResult, DescribeConfigsResult,
+        };
+        let resources = ["ok", "denied", "missing"]
+            .into_iter()
+            .map(|name| (ConfigResourceType::Topic, name.to_string()))
+            .collect::<Vec<_>>();
+        let response = DescribeConfigsResponse::default().with_results(vec![
+            DescribeConfigsResult::default()
+                .with_resource_type(2)
+                .with_resource_name(StrBytes::from_static_str("ok"))
+                .with_configs(vec![DescribeConfigsResourceResult::default()
+                    .with_name(StrBytes::from_static_str("cleanup.policy"))
+                    .with_value(Some(StrBytes::from_static_str("compact")))
+                    .with_config_source(5)]),
+            DescribeConfigsResult::default()
+                .with_resource_type(2)
+                .with_resource_name(StrBytes::from_static_str("denied"))
+                .with_error_code(29),
+        ]);
+        let results = describe_configs_results(response, &resources);
+        let entries = results[&resources[0]].as_ref().unwrap();
+        assert_eq!(entries[0].value.as_deref(), Some("compact"));
+        assert!(entries[0].is_default);
+        assert!(results[&resources[1]]
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("29"));
+        assert!(results[&resources[2]].is_err());
+    }
 
     #[tokio::test]
     async fn create_topics_recovers_from_not_controller() {

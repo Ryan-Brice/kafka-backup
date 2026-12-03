@@ -7,8 +7,10 @@
 pub mod config;
 pub mod consumer_group;
 pub mod context;
+mod keyed_state;
 pub mod message_count;
 pub mod offset_range;
+pub mod policy;
 pub mod webhook;
 
 use std::time::Instant;
@@ -82,6 +84,15 @@ pub trait ValidationCheck: Send + Sync {
 
     /// Execute the check against the given context.
     async fn run(&self, ctx: &ValidationContext) -> Result<ValidationResult>;
+
+    /// Run with the policy snapshot shared by checks in this validation run.
+    async fn run_with_policies(
+        &self,
+        ctx: &ValidationContext,
+        _policies: &policy::TopicPolicies,
+    ) -> Result<ValidationResult> {
+        self.run(ctx).await
+    }
 }
 
 /// Orchestrates execution of all enabled validation checks.
@@ -121,12 +132,21 @@ impl ValidationRunner {
     pub async fn run_all(&self, ctx: &ValidationContext) -> Result<ValidationSummary> {
         let start = Instant::now();
         let mut results = Vec::with_capacity(self.checks.len());
+        let policies = if self
+            .checks
+            .iter()
+            .any(|c| matches!(c.name(), "MessageCountCheck" | "OffsetRangeCheck"))
+        {
+            policy::resolve(ctx).await
+        } else {
+            policy::TopicPolicies::new()
+        };
 
         for check in &self.checks {
             info!(check = check.name(), "Running validation check");
             let check_start = Instant::now();
 
-            match check.run(ctx).await {
+            match check.run_with_policies(ctx, &policies).await {
                 Ok(result) => {
                     match result.outcome {
                         CheckOutcome::Passed => info!(check = check.name(), "Check passed"),

@@ -825,12 +825,14 @@ pub struct BackupOptions {
 
     /// Capture explicit, mutable topic-level configuration overrides in the
     /// backup manifest. Sensitive, read-only, and broker-default values are
-    /// never persisted.
+    /// excluded from restore overrides. Effective cleanup policy and relevant
+    /// retention metadata are always discovered independently of this option.
     #[serde(default = "default_capture_topic_configs")]
     pub capture_topic_configs: bool,
 
     /// Fail the backup when topic configuration cannot be captured. This is
-    /// recommended for compliance and disaster-recovery jobs.
+    /// recommended for compliance and disaster-recovery jobs. Also requires
+    /// effective cleanup-policy discovery when capture_topic_configs is false.
     #[serde(default)]
     pub require_topic_configs: bool,
 

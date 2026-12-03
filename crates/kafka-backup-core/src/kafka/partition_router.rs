@@ -835,6 +835,14 @@ impl PartitionLeaderRouter {
         super::describe_configs(self.bootstrap_client.as_ref(), resources).await
     }
 
+    /// Retain successful effective configurations when other resources fail.
+    pub async fn describe_configs_per_resource(
+        &self,
+        resources: &[(super::ConfigResourceType, String)],
+    ) -> Result<HashMap<(super::ConfigResourceType, String), Result<Vec<super::ConfigEntry>>>> {
+        super::describe_configs_per_resource(self.bootstrap_client.as_ref(), resources).await
+    }
+
     /// Apply incremental configuration changes through the bootstrap client.
     pub async fn incremental_alter_configs(&self, changes: &[super::ConfigChange]) -> Result<()> {
         super::incremental_alter_configs(self.bootstrap_client.as_ref(), changes).await

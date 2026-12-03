@@ -1183,7 +1183,7 @@ RUST_LOG=kafka_backup_core=debug kafka-backup restore --config restore.yaml
 
 ### Validation message counts
 
-`validation run` checks the configured Kafka target; its “restored” count is
+`validation run` checks the configured Kafka target; its observed count is
 a bounded scan of visible `read_committed` application records, not a dry-run
 restore and not the difference between Kafka offsets. Offsets include
 compacted holes, transaction markers and aborted records. An exact count
@@ -1191,6 +1191,32 @@ requires reading the selected partitions, so allow time and network capacity
 for large topics. The scan captures each partition's end before reading and
 excludes later appends; use a quiet target for a stable comparison. Retention
 advancing or a stalled fetch fails the check rather than claiming an exact count.
+
+Backup observes the effective `cleanup.policy` (including inherited values)
+before fetching records. This does not compact or rewrite the archive. A
+configuration-read failure is logged and recorded as unknown; backup still
+honors `backup.require_topic_configs`. Validation reads the target policy and
+uses the captured source policy, or the explicit override from a legacy
+manifest. For each unresolved policy, it logs
+`cleanup.policy is unknown; defaulting to delete for validation`. The assumed
+policy is recorded separately from an observed setting. Give both principals
+topic `DescribeConfigs` access to reliably detect compaction.
+
+For `delete` topics, validation compares physical record counts as before.
+When either side is known to use `compact` or `compact,delete`, it compares the
+latest raw key/value state per partition instead. Latest is determined by
+offset within each side; offsets, timestamps and headers are not compared.
+A null value deletes its key; an empty value does not. Physical counts are
+still reported, but `fail_threshold` does not apply to keyed-state checks.
+Validation uses private temporary disk space proportional to latest state.
+
+Retention, expired tombstones, policy changes, a pruned archive or a later
+live-source boundary can make a comparison inconclusive. Such results warn
+when the difference cannot be determined; read errors, known archive loss
+and demonstrable state mismatches still fail. For compacted topics, the
+offset range check reports bounds without treating source/restore offset
+renumbering as loss. State equality does not prove that the archive contains
+every historical event. Use a quiet, completed restore for parity checks.
 
 `validate-restore` and `restore --dry-run` inspect archive metadata without
 producing records. Overlapping legacy segments, partial PITR windows and
@@ -1215,8 +1241,11 @@ Zero expected and zero observed gives 0%; zero expected and a nonzero delta is
 undefined (`null` in JSON, `n/a` in text). A failed scan or unreadable archive
 has an unknown count (`null`), never an invented zero. `counts_complete: false`
 means aggregate numeric totals contain only known counts and cannot be used as
-a complete shortfall measurement. A topic fails if any partition exceeds
-`fail_threshold` or errors, even when opposite deltas cancel in its total.
+a complete shortfall measurement. A count-based topic fails if any partition
+exceeds `fail_threshold` or errors, even when opposite deltas cancel in its
+total. Compacted-topic rows identify `latest_key_value_state` and report
+live-key counts, missing keys, changed values and inconclusive reasons
+separately from physical record counts.
 
 A backup and a later live scan need not contain the same records. Compaction
 can remove superseded records without changing the offset bounds; retention,
